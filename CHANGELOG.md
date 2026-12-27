@@ -2,7 +2,9 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [6.1.0] - Unreleased
+## [Unreleased]
+
+## [6.1.0] - 2026-12-27
 
 Security hardening and restructuring. No new features were added; several behaviours changed on purpose.
 
@@ -34,9 +36,10 @@ Security hardening and restructuring. No new features were added; several behavi
 - GitHub Actions workflow running syntax, validation, tests and packaging on Node 20 and 22.
 - `SECURITY.md` with the threat model and reporting process.
 
-## [6.0.0]
+## [6.0.0] - 2026-11-13
 
 Initial public upload: Manifest V3 privacy extension with identity fragmentation, trust tiers, tracker blocking and cookie cleanup.
 
-[6.1.0]: #610---unreleased
-[6.0.0]: #600
+[Unreleased]: https://github.com/AilurMela/Onion-Shield/compare/v6.1.0...HEAD
+[6.1.0]: https://github.com/AilurMela/Onion-Shield/compare/v6.0.0...v6.1.0
+[6.0.0]: https://github.com/AilurMela/Onion-Shield/releases/tag/v6.0.0
