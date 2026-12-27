@@ -105,7 +105,8 @@ export function createHarness() {
   sandbox.importScripts = (...files) => {
     for (const file of files) {
       const absolute = path.join(EXTENSION_ROOT, file);
-      loadedScripts.push(path.relative(EXTENSION_ROOT, absolute));
+      // Record POSIX-style paths so assertions stay identical on Windows and Linux.
+      loadedScripts.push(path.relative(EXTENSION_ROOT, absolute).split(path.sep).join('/'));
       vm.runInContext(readFileSync(absolute, 'utf8'), sandbox, { filename: absolute });
     }
   };
