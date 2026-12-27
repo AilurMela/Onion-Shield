@@ -21,6 +21,7 @@ Security hardening and restructuring. No new features were added; several behavi
 - **WebGL2 was not covered** and referenced constants that do not exist. Both WebGL and WebGL2 prototypes are patched with the documented enums (`0x9245`/`0x9246`, `0x1F00`/`0x1F01`).
 - **WebRTC filtering was incomplete.** Only `addEventListener` was wrapped, so `onicecandidate` and `instanceof` broke. The guarded constructor covers both paths and keeps the prototype chain intact.
 - **Proxy settings were written unvalidated** and were not cleared when the feature was switched off. Configuration is validated first and reverted on disable.
+- **`npm run check` failed on Windows.** The test harness recorded OS-native path separators, so the dependency assertion in `tests/service-worker.test.mjs` diverged on Windows while passing on the Linux CI runner. Recorded paths are now POSIX-normalised, so the suite is green on both platforms.
 
 ### Changed
 
@@ -41,5 +42,5 @@ Security hardening and restructuring. No new features were added; several behavi
 Initial public upload: Manifest V3 privacy extension with identity fragmentation, trust tiers, tracker blocking and cookie cleanup.
 
 [Unreleased]: https://github.com/AilurMela/Onion-Shield/compare/v6.1.0...HEAD
-[6.1.0]: https://github.com/AilurMela/Onion-Shield/compare/v6.0.0...v6.1.0
-[6.0.0]: https://github.com/AilurMela/Onion-Shield/releases/tag/v6.0.0
+[6.1.0]: https://github.com/AilurMela/Onion-Shield/releases/tag/v6.1.0
+[6.0.0]: https://github.com/AilurMela/Onion-Shield/commit/5e8322e4405269501f4cb124188c0635260f2155
