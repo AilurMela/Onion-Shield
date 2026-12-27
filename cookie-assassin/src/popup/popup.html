@@ -2,13 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Cookie-Assassin</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <header class="header">
     <div class="brand">
-      <span class="logo">◈</span>
+      <span class="logo" aria-hidden="true">◈</span>
       <div>
         <h1 id="brand-name" data-i18n="extName"></h1>
         <p id="domain-label" class="domain">—</p>
@@ -18,11 +19,12 @@
 
   <!-- Identity status -->
   <section class="identity-card" id="identity-card">
-    <span id="identity-status" class="identity-status">—</span>
+    <span id="identity-status" class="identity-status" role="status" aria-live="polite">—</span>
+    <span id="auto-note" class="auto-note" hidden></span>
   </section>
 
   <!-- Dashboard -->
-  <section class="dashboard">
+  <section class="dashboard" aria-label="Statistics">
     <div class="stat-card">
       <span class="stat-label" data-i18n="statBounty"></span>
       <span id="stat-bounty" class="stat-value">0</span>
@@ -56,12 +58,12 @@
     <!-- State 2: scanning -->
     <section id="state-scanning" class="state" hidden>
       <div class="spinner" aria-hidden="true"></div>
-      <p class="hint" data-i18n="scanningHint"></p>
+      <p class="hint" data-i18n="scanningHint" role="status" aria-live="polite"></p>
     </section>
 
     <!-- State 3: results -->
     <section id="state-result" class="state" hidden>
-      <div id="accordion" class="accordion"></div>
+      <div id="accordion" class="accordion" aria-label="Classified items"></div>
       <div class="actions">
         <button id="btn-clean" class="btn btn-danger" data-i18n="btnClean"></button>
         <button id="btn-back-result" class="btn btn-ghost" data-i18n="btnRescan"></button>
@@ -70,13 +72,15 @@
 
     <!-- State 4: done -->
     <section id="state-done" class="state" hidden>
-      <p id="done-text" class="done-text"></p>
+      <p id="done-text" class="done-text" role="status" aria-live="polite"></p>
       <button id="btn-back-done" class="btn btn-ghost" data-i18n="btnBack"></button>
     </section>
   </main>
 
-  <!-- Shared classifier + popup logic. -->
-  <script src="../content/injector.js"></script>
+  <!-- Shared core modules, then popup logic. -->
+  <script src="../core/trust.js"></script>
+  <script src="../core/classifier.js"></script>
+  <script src="../core/engine.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
