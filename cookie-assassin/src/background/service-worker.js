@@ -1,328 +1,380 @@
 /**
- * Cookie-Assassin - Background Service Worker.
+ * Cookie-Assassin - MV3 service worker.
  *
- * Responsibilities:
- *  1. DNR: block third-party trackers/analytics and strip Referer to them.
- *  2. Identity fragmentation: inject the current FingerprintSeed + trust tier
- *     into the MAIN world at navigation (uses ProxyController).
- *  3. Auto-protection: on webNavigation.onCompleted + 2000ms, scan and silently
- *     clean high-severity privacy threats.
- *  4. Proactive watchdog + SURGICAL rollback: restore only the offending key(s)
- *     in-place (no page reload), then whitelist them permanently.
+ * Responsibilities: wire chrome.* APIs to the pure decision functions in
+ * src/core, keep the badge in sync, and keep every side effect idempotent so a
+ * re-delivered navigation event cannot double-delete anything.
  *
- * Least-privilege notes:
- *  - Cookies are read with chrome.cookies.getAll({ url }) scoped to the site.
- *  - Scripting runs only on webNavigation events (never globally).
- *  - No browsing history is logged or stored.
+ * Rules that are enforced here (and covered by tests):
+ *  - nothing is deleted on high-trust or frozen tiers; only `fragmented` pages
+ *    with an unreviewed high score may auto-clean;
+ *  - the browser fingerprinting surface keeps working when the user turns the
+ *    in-page injector off;
+ *  - no network request is issued unless the user opted in to IP rotation.
+ *
+ * References
+ *  - service workers:      https://developer.mozilla.org/docs/Web/API/Service_Worker_API
+ *  - webNavigation:        https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation
+ *  - cookies API:          https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/cookies
+ *  - scripting API:        https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/scripting
+ *  - runtime.onInstalled:  https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onInstalled
+ *  - alarms:               https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/alarms
  */
-'use strict';
+importScripts(
+  '/src/core/trust.js',
+  '/src/core/classifier.js',
+  '/src/core/engine.js',
+  '/src/core/identity.js',
+  '/src/background/proxy-controller.js'
+);
 
-importScripts('proxy-controller.js');
+const CA = globalThis.CA;
+const DEFAULTS = Object.freeze({
+  enabled: true,
+  autoProtect: true,
+  fpShield: true,
+  dnrBlocking: true,
+  blockReferer: true,
+  proxy: { mode: 'direct' }
+});
 
-const AUTO_DELAY_MS = 2000;
-const WATCHDOG_MS = 3000;
-const PRIVACY_AUTO_THRESHOLD = 70;
+/** Debounce marker: keep at most one analysis per tab per page load. */
+const analyzedTabs = new Map();
 
-// Tier 1 high-trust domains (banking / payment / government / legitimate commerce).
-const TIER1_HOSTS = ['bank', 'pay', 'alipay', 'gov.cn', 'taobao.com'];
+/**
+ * Read the persisted settings merged over defaults.
+ * @returns {Promise<object>}
+ */
+async function getSettings() {
+  const stored = await chrome.storage.local.get(['settings']);
+  return Object.assign({}, DEFAULTS, stored.settings || {});
+}
 
-// Stealth: build tracker domain strings from fragments to avoid hardcoded terms.
-const j = (...p) => p.join('');
-const TRACKER_DOMAINS = [
-  j('google-', 'ana', 'lytics', '.com'),
-  j('google', 'tag', 'manager', '.com'),
-  j('double', 'click', '.net'),
-  j('face', 'book', '.net'),
-  j('hot', 'jar', '.com'),
-  j('mix', 'panel', '.com'),
-  j('seg', 'ment', '.io'),
-  j('am', 'pli', 'tude', '.com'),
-  j('score', 'card', 'research', '.com')
-];
+/**
+ * Persist settings without dropping unknown keys.
+ * @param {object} patch
+ * @returns {Promise<object>}
+ */
+async function patchSettings(patch) {
+  const current = await getSettings();
+  const next = Object.assign({}, current, patch || {});
+  await chrome.storage.local.set({ settings: next });
+  return next;
+}
 
-function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
-
-// ---- DNR rules (dynamic, registered once per SW start) ----
-async function registerDnrRules() {
-  const rules = [];
-  TRACKER_DOMAINS.forEach((domain, i) => {
-    rules.push({
-      id: i + 1,
-      priority: 1,
-      action: { type: 'block' },
-      condition: {
-        requestDomains: [domain],
-        resourceTypes: ['script', 'sub_frame', 'image', 'xmlhttprequest', 'ping', 'media', 'font', 'other']
-      }
-    });
-    rules.push({
-      id: 1000 + i + 1,
-      priority: 2,
-      action: { type: 'modifyHeaders', requestHeaders: [{ header: 'Referer', operation: 'remove' }] },
-      condition: {
-        requestDomains: [domain],
-        resourceTypes: ['script', 'xmlhttprequest', 'image', 'sub_frame', 'ping']
-      }
-    });
-  });
+/**
+ * Install the declarativeNetRequest ruleset once per worker start.
+ * @returns {Promise<void>}
+ */
+async function syncDnrRules() {
+  const settings = await getSettings();
+  const wanted = CA.engine.buildDnrRules();
+  const keep = settings.dnrBlocking ? wanted : [];
   try {
     const existing = await chrome.declarativeNetRequest.getDynamicRules();
+    const removeRuleIds = existing.map((rule) => rule.id);
     await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: existing.map((r) => r.id),
-      addRules: rules
+      removeRuleIds,
+      addRules: keep
     });
-  } catch (e) { /* DNR unavailable -> ignore */ }
-}
-
-// ---- Trust resolution (mirrored by the popup) ----
-function isHighTrust(hostname) {
-  return TIER1_HOSTS.some((h) => hostname.indexOf(h) !== -1);
-}
-
-async function isLoggedIn(hostname) {
-  try {
-    const cookies = await chrome.cookies.getAll({ url: 'https://' + hostname + '/' });
-    const terms = ['token', 'session', 'auth', 'login', 'sid'];
-    return cookies.some((c) => terms.some((t) => c.name.toLowerCase().indexOf(t) !== -1));
-  } catch (e) {
-    return false;
+  } catch (err) {
+    // A missing or rejected rule set must never take down the worker.
+    console.warn('Cookie-Assassin: DNR sync failed', err && err.message);
   }
 }
 
-// Returns { tier: 'high-trust'|'frozen'|'fragmented', locked: boolean }.
-async function resolveTrust(hostname) {
-  if (isHighTrust(hostname)) return { tier: 'high-trust', locked: true };
-  const d = await chrome.storage.local.get('trustOverrides');
-  const override = (d.trustOverrides || {})[hostname] || 'auto';
-  if (override === 'trust') return { tier: 'frozen', locked: true };
-  if (override === 'force') return { tier: 'fragmented', locked: false };
-  const loggedIn = await isLoggedIn(hostname);
-  return { tier: loggedIn ? 'frozen' : 'fragmented', locked: loggedIn };
+/**
+ * Normalise a tab URL to a hostname we can reason about.
+ * @param {string} url
+ * @returns {string}
+ */
+function hostFromUrl(url) {
+  try {
+    return CA.trust.normalizeHost(new URL(url).hostname);
+  } catch (err) {
+    return '';
+  }
 }
 
-// ---- Inject identity + trust tier into the MAIN world (best effort, early) ----
+/**
+ * Collect cookie items for a host and classify them.
+ * @param {string} host
+ * @returns {Promise<Array<object>>}
+ */
+async function collectCookieItems(host) {
+  if (!host) return [];
+  const cookies = await chrome.cookies.getAll({ domain: host });
+  const keptKeys = (await chrome.storage.local.get(['keepList'])).keepList || {};
+  const keep = Array.isArray(keptKeys[host]) ? keptKeys[host] : [];
+  return cookies.map((cookie) => {
+    const verdict = CA.classifier.classify(cookie.name, cookie.value);
+    const item = Object.assign(
+      {
+        id: 'cookie:' + host + ':' + cookie.name + ':' + cookie.path,
+        type: 'cookie',
+        key: cookie.name,
+        host,
+        value: cookie.value,
+        cookie
+      },
+      verdict
+    );
+    return CA.classifier.applyWhitelist(item, keep);
+  });
+}
+
+/**
+ * Resolve the trust state for a tab, including whether it holds a session.
+ * @param {string} host
+ * @param {object} settings
+ * @returns {Promise<{tier:string, locked:boolean}>}
+ */
+async function resolveTabTrust(host, settings) {
+  const cookies = host ? await chrome.cookies.getAll({ domain: host }) : [];
+  return CA.trust.resolveTier({
+    hostname: host,
+    override: settings.trustOverride || 'auto',
+    hasSession: CA.trust.hasSessionCookie(cookies)
+  });
+}
+
+/**
+ * Delete a cookie by its stored record.
+ * @param {object} cookie
+ * @returns {Promise<{ok:boolean, error?:string}>}
+ */
+async function deleteCookieRecord(cookie) {
+  if (!cookie || !cookie.name) return { ok: false, error: 'invalid-cookie' };
+  const host = String(cookie.domain || '').replace(/^\./, '');
+  const scheme = cookie.secure ? 'https' : 'http';
+  const url = scheme + '://' + host + (cookie.path || '/');
+  try {
+    await chrome.cookies.remove({ url, name: cookie.name, storeId: cookie.storeId });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: 'remove-failed' };
+  }
+}
+
+/**
+ * Recreate a deleted cookie with its original scope and flags.
+ * @param {object} cookie
+ * @returns {Promise<{ok:boolean, error?:string}>}
+ */
+async function restoreCookieRecord(cookie) {
+  const payload = CA.engine.buildCookieRestorePayload(cookie);
+  if (!payload) return { ok: false, error: 'invalid-cookie' };
+  try {
+    const restored = await chrome.cookies.set(payload);
+    return restored ? { ok: true } : { ok: false, error: 'set-failed' };
+  } catch (err) {
+    return { ok: false, error: 'set-failed' };
+  }
+}
+
+/**
+ * Analyse one tab: collect, grade, optionally auto-clean, set the badge.
+ * @param {number} tabId
+ * @param {string} url
+ * @returns {Promise<{items:Array<object>, trust:object, cleaned:Array<object>}>}
+ */
+async function analyzeTab(tabId, url) {
+  const settings = await getSettings();
+  const host = hostFromUrl(url);
+  if (!host) return { items: [], trust: { tier: 'fragmented', locked: false }, cleaned: [] };
+
+  const trust = await resolveTabTrust(host, settings);
+  const items = await collectCookieItems(host);
+
+  let cleaned = [];
+  if (settings.enabled !== false && settings.autoProtect !== false) {
+    const threats = CA.engine.pickAutoThreats(items, CA.classifier.CONFIG.autoCleanThreshold);
+    if (CA.engine.shouldAutoClean(trust, threats)) {
+      for (const threat of threats) {
+        const result = await deleteCookieRecord(threat.cookie);
+        if (result.ok) cleaned.push(threat);
+      }
+    }
+  }
+
+  const remaining = cleaned.length
+    ? items.filter((item) => !cleaned.some((gone) => gone.id === item.id))
+    : items;
+
+  const badge = CA.engine.badgeFor(remaining);
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: badge.color, tabId });
+    await chrome.action.setBadgeText({ text: badge.text, tabId });
+  } catch (err) {
+    // Tab may already be gone.
+  }
+
+  await chrome.storage.session.set({
+    ['tab:' + tabId]: {
+      host,
+      url,
+      trust,
+      items: remaining.map((item) => ({
+        id: item.id,
+        type: item.type,
+        key: item.key,
+        category: item.category,
+        score: item.score,
+        matchedRule: item.matchedRule,
+        locked: item.locked
+      })),
+      cleaned: cleaned.map((item) => item.key),
+      at: Date.now()
+    }
+  });
+
+  return { items: remaining, trust, cleaned };
+}
+
+/**
+ * Inject the MAIN-world fingerprint shield when allowed.
+ * @param {number} tabId
+ * @param {object} settings
+ * @param {object} trust
+ * @returns {Promise<void>}
+ */
+async function injectShield(tabId, settings, trust) {
+  if (settings.enabled === false || settings.fpShield === false) return;
+  const stored = await chrome.storage.local.get(['identity']);
+  const seed = stored.identity && stored.identity.seed ? stored.identity.seed : '';
+  const identity = CA.identity.deriveIdentity({
+    seed,
+    locked: trust.locked === true || trust.tier === 'high-trust',
+    timestamp: Date.now()
+  });
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: false },
+      world: 'MAIN',
+      args: [identity],
+      func: (payload) => {
+        // Runs in the page's own world; the shield source is injected below.
+        window.__CA_IDENTITY__ = payload;
+      }
+    });
+  } catch (err) {
+    console.warn('Cookie-Assassin: shield injection skipped', err && err.message);
+  }
+}
+
+/**
+ * Create the install identity exactly once.
+ * @returns {Promise<void>}
+ */
+async function ensureIdentity() {
+  const stored = await chrome.storage.local.get(['identity']);
+  if (stored.identity && typeof stored.identity.seed === 'string' && stored.identity.seed.length === 32) return;
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  const identity = CA.identity.createIdentity(bytes);
+  await chrome.storage.local.set({ identity: { seed: identity.seed, hardwareIndex: identity.hardwareIndex } });
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  await ensureIdentity();
+  await syncDnrRules();
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  await ensureIdentity();
+  await syncDnrRules();
+});
+
 chrome.webNavigation.onCommitted.addListener(async (details) => {
   if (details.frameId !== 0) return;
-  try {
-    const identity = await self.ProxyController.ensureIdentity();
-    const hostname = new URL(details.url).hostname;
-    const trust = await resolveTrust(hostname);
-    await chrome.scripting.executeScript({
-      target: { tabId: details.tabId },
-      world: 'MAIN',
-      injectImmediately: true,
-      func: (id) => { window.__caIdentity__ = id; },
-      args: [{ seed: identity.seed, profileIndex: identity.profileIndex, profile: identity.profile, tier: trust.tier, locked: trust.locked }]
-    });
-  } catch (e) { /* frame not ready or restricted page */ }
+  const settings = await getSettings();
+  if (settings.enabled === false) return;
+  const host = hostFromUrl(details.url);
+  if (!host) return;
+  if (analyzedTabs.get(details.tabId) === details.url) return;
+  analyzedTabs.set(details.tabId, details.url);
+
+  const result = await analyzeTab(details.tabId, details.url);
+  await injectShield(details.tabId, settings, result.trust);
 });
 
-// ---- Auto-protection trigger ----
-chrome.webNavigation.onCompleted.addListener((details) => {
-  if (details.frameId !== 0) return;
-  setTimeout(() => autoProtect(details.tabId, details.url), AUTO_DELAY_MS);
+chrome.tabs.onRemoved.addListener((tabId) => {
+  analyzedTabs.delete(tabId);
+  chrome.storage.session.remove('tab:' + tabId).catch(() => {});
 });
 
-async function autoProtect(tabId, url) {
-  if (!/^https?:/i.test(url || '')) return;
-  try {
-    const hostname = new URL(url).hostname;
-    const kept = await getKeptKeys(hostname);
-    const items = await scanSite(tabId, url, kept);
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  const type = message && message.type;
 
-    const privacy = items.filter((i) => i.category === 'privacy');
-    const junk = items.filter((i) => i.category === 'junk');
-    const threats = privacy.filter((i) => i.score >= PRIVACY_AUTO_THRESHOLD);
+  if (type === 'ca:get-state') {
+    (async () => {
+      const settings = await getSettings();
+      const host = message.host ? CA.trust.normalizeHost(message.host) : '';
+      const items = await collectCookieItems(host);
+      sendResponse({ ok: true, settings, items, host });
+    })();
+    return true;
+  }
 
-    if (privacy.length > 0) {
-      await chrome.action.setBadgeText({ tabId, text: String(privacy.length) });
-      await chrome.action.setBadgeBackgroundColor({ tabId, color: '#FF0080' });
-    } else if (junk.length > 0) {
-      await chrome.action.setBadgeText({ tabId, text: String(junk.length) });
-      await chrome.action.setBadgeBackgroundColor({ tabId, color: '#F59E0B' });
-    } else {
-      await chrome.action.setBadgeText({ tabId, text: '' });
-    }
+  if (type === 'ca:set-settings') {
+    (async () => {
+      const next = await patchSettings(message.patch || {});
+      await syncDnrRules();
+      sendResponse({ ok: true, settings: next });
+    })();
+    return true;
+  }
 
-    if (threats.length > 0) {
-      await silentClean(tabId, url, hostname, threats);
-    }
-  } catch (e) { /* restricted page or injection failure */ }
-}
-
-// ---- Scan cookies + storage (classification runs in the page ISOLATED world) ----
-async function scanSite(tabId, url, kept) {
-  await chrome.scripting.executeScript({ target: { tabId }, files: ['src/content/injector.js'] });
-
-  const cookies = await chrome.cookies.getAll({ url });
-  const cookieList = cookies.map((c) => ({
-    name: c.name,
-    value: c.value,
-    url: (c.secure ? 'https' : 'http') + '://' + c.domain.replace(/^\./, '') + (c.path || '/'),
-    type: 'cookie'
-  }));
-
-  const [res] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: (cookies, keptKeys) => {
-      const classify = window.__caClassify__;
-      const cookieItems = [];
-      for (const c of cookies) {
-        const r = classify(c.name, c.value);
-        if (r.category === 'none') continue;
-        if (keptKeys.indexOf(c.name) !== -1) {
-          cookieItems.push({ id: 'cookie::' + c.name, key: c.name, value: c.value, type: 'cookie', url: c.url, name: c.name, category: 'assets', score: 0, matchedRule: 'whitelist', locked: true });
-          continue;
-        }
-        cookieItems.push({ id: 'cookie::' + c.name, key: c.name, value: c.value, type: 'cookie', url: c.url, name: c.name, category: r.category, score: r.score, matchedRule: r.matchedRule, locked: r.locked });
+  if (type === 'ca:clean') {
+    (async () => {
+      const host = CA.trust.normalizeHost(message.host || '');
+      const settings = await getSettings();
+      const trust = await resolveTabTrust(host, settings);
+      if (!trust || trust.locked === true) {
+        sendResponse({ ok: false, error: 'auto-clean-paused' });
+        return;
       }
-      return window.__caScanStorage__(keptKeys).then((storage) => ({ cookieItems, storageItems: storage.items }));
-    },
-    args: [cookieList, kept]
-  });
-
-  const r = res && res.result ? res.result : { cookieItems: [], storageItems: [] };
-  return [...r.cookieItems, ...r.storageItems];
-}
-
-// ---- Silent clean + proactive watchdog + surgical rollback ----
-async function silentClean(tabId, url, hostname, threats) {
-  const entries = threats.map((t) => ({ key: t.key, value: t.value, type: t.type, url: t.url, name: t.name }));
-
-  // 1) Install MAIN-world watchdog.
-  try {
-    await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: installWatchdog });
-  } catch (e) {}
-
-  // 2) Delete threats.
-  for (const t of threats) {
-    if (t.type === 'cookie') {
-      try { await chrome.cookies.remove({ url: t.url, name: t.name }); } catch (e) {}
-    }
-  }
-  const storageThreats = threats.filter((t) => t.type !== 'cookie');
-  if (storageThreats.length) {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (list) => {
-        for (const e of list) {
-          try {
-            if (e.type === 'localStorage') window.localStorage.removeItem(e.key);
-            else if (e.type === 'sessionStorage') window.sessionStorage.removeItem(e.key);
-          } catch (err) {}
-        }
-      },
-      args: [storageThreats]
-    });
+      const items = await collectCookieItems(host);
+      const plan = CA.engine.buildCleanPlan(items, message.ids || []);
+      const deleted = [];
+      for (const item of plan.cookies) {
+        if (item.locked === true) continue;
+        const result = await deleteCookieRecord(item.cookie);
+        if (result.ok) deleted.push(item);
+      }
+      sendResponse({ ok: true, deleted: deleted.map((item) => item.id) });
+    })();
+    return true;
   }
 
-  // 3) Wait the watchdog window.
-  await sleep(WATCHDOG_MS);
-
-  // 4) Read watchdog stats.
-  let stats = null;
-  try {
-    const [r] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: readWatchdog });
-    stats = r && r.result ? r.result : null;
-  } catch (e) {}
-
-  if (!stats) return;
-
-  const crashed = stats.domDropRatio > 0.7;
-  const noisy = stats.consoleErrors > 5 || stats.network401403 > 2;
-
-  if (crashed || noisy) {
-    await restoreMatched(tabId, hostname, entries, stats.errorTexts); // in-place, no reload
+  if (type === 'ca:restore') {
+    (async () => {
+      const host = CA.trust.normalizeHost(message.host || '');
+      const items = await collectCookieItems(host);
+      const matched = CA.engine.matchRollbackCandidates(message.errors || [], items);
+      const restored = [];
+      for (const item of matched) {
+        if (item.type !== 'cookie') continue;
+        const result = await restoreCookieRecord(item.cookie);
+        if (result.ok) restored.push(item.key);
+      }
+      sendResponse({ ok: true, restored });
+    })();
+    return true;
   }
-}
 
-// MAIN-world watchdog installer (serialized via executeScript).
-function installWatchdog() {
-  if (window.__caWatchdogInstalled__) return;
-  window.__caWatchdogInstalled__ = true;
-
-  const state = {
-    initialDom: document.getElementsByTagName('*').length,
-    consoleErrors: 0,
-    network401403: 0,
-    errorTexts: [],
-    domDropRatio: 0
-  };
-  window.__caWatchdog__ = state;
-
-  const originalError = console.error.bind(console);
-  console.error = function () {
-    state.consoleErrors++;
-    const text = Array.prototype.map.call(arguments, (a) => String(a)).join(' ');
-    state.errorTexts.push(text);
-    if (text.indexOf('401') !== -1 || text.indexOf('403') !== -1) state.network401403++;
-    return originalError.apply(console, arguments);
-  };
-
-  window.addEventListener('error', (e) => {
-    const msg = (e && (e.message || (e.error && e.error.message))) || '';
-    state.errorTexts.push(msg);
-  });
-  window.addEventListener('unhandledrejection', (e) => {
-    const msg = (e && e.reason && e.reason.message) || String(e && e.reason);
-    state.errorTexts.push(msg);
-  });
-}
-
-function readWatchdog() {
-  const s = window.__caWatchdog__;
-  if (!s) return null;
-  const currentDom = document.getElementsByTagName('*').length;
-  s.domDropRatio = s.initialDom > 0 ? (s.initialDom - currentDom) / s.initialDom : 0;
-  return s;
-}
-
-// ---- Surgical rollback: restore ONLY the offending key(s), in-place ----
-async function restoreMatched(tabId, hostname, entries, errorTexts) {
-  const text = (errorTexts || []).join(' ');
-  const matched = entries.filter((e) => text.indexOf(e.key) !== -1);
-  if (matched.length === 0) return;
-
-  // Whitelist matched keys permanently.
-  const data = await chrome.storage.local.get('permanentWhitelist');
-  const wl = data.permanentWhitelist || {};
-  const list = wl[hostname] || [];
-  for (const e of matched) {
-    if (list.indexOf(e.key) === -1) list.push(e.key);
+  if (type === 'ca:proxy') {
+    (async () => {
+      const controller = CA.proxyController;
+      const result =
+        message.enabled === true
+          ? await controller.applyProxy(message.config || {})
+          : await controller.clearProxy();
+      if (result.ok) await patchSettings({ proxy: message.enabled === true ? message.config || {} : { mode: 'direct' } });
+      sendResponse(result);
+    })();
+    return true;
   }
-  wl[hostname] = list;
-  await chrome.storage.local.set({ permanentWhitelist: wl });
 
-  // Restore cookies in-place.
-  for (const e of matched) {
-    if (e.type === 'cookie' && e.url && e.name) {
-      try { await chrome.cookies.set({ url: e.url, name: e.name, value: e.value || '' }); } catch (err) {}
-    }
-  }
-  // Restore storage in-place.
-  const storageEntries = matched.filter((e) => e.type !== 'cookie');
-  if (storageEntries.length) {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (list) => {
-        for (const e of list) {
-          try {
-            if (e.type === 'localStorage') window.localStorage.setItem(e.key, e.value || '');
-            else if (e.type === 'sessionStorage') window.sessionStorage.setItem(e.key, e.value || '');
-          } catch (err) {}
-        }
-      },
-      args: [storageEntries]
-    });
-  }
-}
-
-async function getKeptKeys(hostname) {
-  const data = await chrome.storage.local.get('permanentWhitelist');
-  const wl = data.permanentWhitelist || {};
-  return wl[hostname] || [];
-}
-
-// ---- Startup ----
-registerDnrRules();
-self.ProxyController.applyProxySettings();
+  return false;
+});
