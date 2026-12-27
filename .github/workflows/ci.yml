@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lint, validate and test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ['20', '22']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Use Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Syntax check
+        run: node scripts/syntax-check.mjs
+
+      - name: Static extension validation
+        run: node scripts/validate-extension.mjs
+
+      - name: Unit and integration tests
+        run: node --test "tests/**/*.test.mjs"
+
+      - name: Package the extension for reviewers
+        run: |
+          cd cookie-assassin
+          zip -r ../onion-shield-${{ github.sha }}.zip . -x '*.DS_Store'
+          cd ..
+          unzip -l onion-shield-${{ github.sha }}.zip
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: onion-shield-${{ matrix.node }}
+          path: onion-shield-${{ github.sha }}.zip
+          if-no-files-found: error

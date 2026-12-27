@@ -1,0 +1,17 @@
+{
+  "name": "onion-shield",
+  "version": "6.1.0",
+  "private": true,
+  "description": "Cookie-Assassin: a local-only, Manifest V3 privacy extension (identity fragmentation, trust tiers, precise cleanup).",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test \"tests/**/*.test.mjs\"",
+    "validate": "node scripts/validate-extension.mjs",
+    "syntax": "node scripts/syntax-check.mjs",
+    "check": "npm run syntax && npm run validate && npm test"
+  }
+}

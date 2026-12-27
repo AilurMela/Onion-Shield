@@ -1,0 +1,23 @@
+# Dependencies are intentionally absent, but keep the usual noise out.
+node_modules/
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Build output
+dist/
+*.zip
+*.crx
+*.pem
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Logs and local scratch files
+*.log
+.tmp-*
+coverage/
