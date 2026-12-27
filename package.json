@@ -9,7 +9,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test \"tests/**/*.test.mjs\"",
+    "test": "node --test tests/*.test.mjs",
     "validate": "node scripts/validate-extension.mjs",
     "syntax": "node scripts/syntax-check.mjs",
     "check": "npm run syntax && npm run validate && npm test"

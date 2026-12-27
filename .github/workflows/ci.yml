@@ -31,8 +31,10 @@ jobs:
       - name: Static extension validation
         run: node scripts/validate-extension.mjs
 
+      # The shell expands the glob, so this works on Node 20 and 22 alike
+      # (node --test gained its own glob support only in Node 22).
       - name: Unit and integration tests
-        run: node --test "tests/**/*.test.mjs"
+        run: node --test tests/*.test.mjs
 
       - name: Package the extension for reviewers
         run: |
