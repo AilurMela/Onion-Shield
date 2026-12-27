@@ -1,14 +1,26 @@
+/**
+ * Cookie-Assassin - Popup controller.
+ *
+ * Thin UI layer: every decision comes from window.CA (trust / classifier /
+ * engine), so the popup and the service worker can never disagree about which
+ * tier a host is in or which item may be deleted.
+ *
+ * References
+ *  - chrome.i18n:      https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/i18n
+ *  - chrome.tabs:      https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/tabs
+ *  - chrome.cookies:   https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/cookies
+ *  - chrome.scripting: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/scripting
+ */
 'use strict';
 
-// ---- i18n helper ----
-function t(key, subs) {
-  return chrome.i18n.getMessage(key, subs) || key;
-}
+const core = window.CA;
+const SCAN_FILES = ['/src/core/classifier.js', '/src/content/content-scan.js'];
 
-// ---- DOM references ----
+// ---- DOM references -------------------------------------------------------
 const domainLabel = document.getElementById('domain-label');
 const identityCard = document.getElementById('identity-card');
 const identityStatus = document.getElementById('identity-status');
+const autoNote = document.getElementById('auto-note');
 const trustSelect = document.getElementById('trust-select');
 const statBounty = document.getElementById('stat-bounty');
 const statBlocked = document.getElementById('stat-blocked');
@@ -24,17 +36,18 @@ const btnBackResult = document.getElementById('btn-back-result');
 const btnBackDone = document.getElementById('btn-back-done');
 const doneText = document.getElementById('done-text');
 
-// ---- State ----
+// ---- State ----------------------------------------------------------------
 let currentTab = null;
 let currentUrl = '';
 let currentHostname = '';
 let currentItems = [];
-const cookieMap = new Map(); // id -> { url, name }
 
-// Tier 1 high-trust domains (mirrors the service worker).
-const TIER1_HOSTS = ['bank', 'pay', 'alipay', 'gov.cn', 'taobao.com'];
+// ---- Helpers --------------------------------------------------------------
+function t(key, substitutions) {
+  const message = chrome.i18n.getMessage(key, substitutions);
+  return message || key;
+}
 
-// ---- Helpers ----
 function showState(name) {
   stateInitial.hidden = name !== 'initial';
   stateScanning.hidden = name !== 'scanning';
@@ -42,20 +55,12 @@ function showState(name) {
   stateDone.hidden = name !== 'done';
 }
 
-async function getActiveTab() {
-  let [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab) {
-    [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  }
-  return tab;
+function truncate(value, max) {
+  const text = value == null ? '' : String(value);
+  return text.length > max ? text.slice(0, max) + '...' : text;
 }
 
-function truncate(s, max) {
-  const str = s == null ? '' : String(s);
-  return str.length > max ? str.slice(0, max) + '...' : str;
-}
-
-// Safe DOM builder: always textContent, never innerHTML with page data.
+/** Safe DOM builder: textContent only, never innerHTML with page data. */
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -63,116 +68,158 @@ function el(tag, className, text) {
   return node;
 }
 
-// ---- Stats ----
-async function getStats() {
-  const d = await chrome.storage.local.get('stats');
-  return d.stats || { bounty: 0, blocked: 0, freedKB: 0 };
-}
-async function saveStats(s) {
-  await chrome.storage.local.set({ stats: s });
-}
-async function renderStats() {
-  const s = await getStats();
-  statBounty.textContent = s.bounty;
-  statBlocked.textContent = s.blocked;
-  statFreed.textContent = (s.freedKB || 0).toFixed(1) + ' KB';
-}
-
-// ---- Whitelist ----
-async function getKeptKeys(hostname) {
-  const d = await chrome.storage.local.get('permanentWhitelist');
-  const wl = d.permanentWhitelist || {};
-  return wl[hostname] || [];
-}
-
-// ---- Identity resolution (mirrors the service worker) ----
-async function isLoggedIn(hostname) {
+async function getActiveTab() {
+  let tabs = [];
   try {
-    const cookies = await chrome.cookies.getAll({ url: 'https://' + hostname + '/' });
-    const terms = ['token', 'session', 'auth', 'login', 'sid'];
-    return cookies.some((c) => terms.some((term) => c.name.toLowerCase().indexOf(term) !== -1));
-  } catch (e) {
-    return false;
+    tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch (err) {
+    tabs = [];
   }
+  if (!tabs.length) {
+    try {
+      tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    } catch (err) {
+      tabs = [];
+    }
+  }
+  return tabs[0] || null;
 }
 
+// ---- Stats ----------------------------------------------------------------
+async function getStats() {
+  const data = await chrome.storage.local.get('stats');
+  const stats = (data && data.stats) || {};
+  return {
+    bounty: Number(stats.bounty) || 0,
+    blocked: Number(stats.blocked) || 0,
+    freedKB: Number(stats.freedKB) || 0
+  };
+}
+
+async function renderStats() {
+  const stats = await getStats();
+  statBounty.textContent = String(stats.bounty);
+  statBlocked.textContent = String(stats.blocked);
+  statFreed.textContent = stats.freedKB.toFixed(1) + ' KB';
+}
+
+async function addStats(delta) {
+  const stats = await getStats();
+  const next = {
+    bounty: stats.bounty + delta.bounty,
+    blocked: stats.blocked + delta.blocked,
+    freedKB: stats.freedKB + delta.freedBytes / 1024
+  };
+  await chrome.storage.local.set({ stats: next });
+  await renderStats();
+}
+
+// ---- Whitelist ------------------------------------------------------------
+async function getKeptKeys(hostname) {
+  const data = await chrome.storage.local.get('permanentWhitelist');
+  const map = (data && data.permanentWhitelist) || {};
+  return Array.isArray(map[hostname]) ? map[hostname] : [];
+}
+
+// ---- Trust ----------------------------------------------------------------
 async function resolveIdentity(hostname) {
-  if (TIER1_HOSTS.some((h) => hostname.indexOf(h) !== -1)) {
-    return { status: 'high-trust' };
+  let override = 'auto';
+  try {
+    const data = await chrome.storage.local.get('trustOverrides');
+    const map = (data && data.trustOverrides) || {};
+    override = map[hostname] || 'auto';
+  } catch (err) {
+    override = 'auto';
   }
-  const d = await chrome.storage.local.get('trustOverrides');
-  const override = (d.trustOverrides || {})[hostname] || 'auto';
-  if (override === 'trust') return { status: 'frozen' };
-  if (override === 'force') return { status: 'fragmented' };
-  const loggedIn = await isLoggedIn(hostname);
-  return { status: loggedIn ? 'frozen' : 'fragmented' };
+
+  let cookies = [];
+  try {
+    cookies = await chrome.cookies.getAll({ url: 'https://' + hostname + '/' });
+  } catch (err) {
+    cookies = [];
+  }
+
+  return core.trust.resolveTier({
+    hostname,
+    override,
+    hasSession: core.trust.hasSessionCookie(cookies)
+  });
 }
 
-function renderIdentity(status) {
-  identityCard.className = 'identity-card ' + status;
-  const map = {
+function renderIdentity(tier) {
+  identityCard.className = 'identity-card ' + tier.tier;
+  const labels = {
     fragmented: '🟢 ' + t('identityFragmented'),
     frozen: '🔒 ' + t('identityFrozen'),
     'high-trust': '🛡️ ' + t('identityHighTrust')
   };
-  identityStatus.textContent = map[status] || '—';
+  identityStatus.textContent = labels[tier.tier] || '—';
+  // Automatic deletion is intentionally paused on trusted / signed-in sites.
+  autoNote.hidden = tier.locked !== true;
+  autoNote.textContent = t('autoCleanPaused');
 }
 
 async function refreshIdentity() {
-  if (!currentHostname) return;
-  const id = await resolveIdentity(currentHostname);
-  renderIdentity(id.status);
+  if (!currentHostname) return null;
+  const tier = await resolveIdentity(currentHostname);
+  renderIdentity(tier);
+  return tier;
 }
 
 async function syncTrustSelect() {
-  const d = await chrome.storage.local.get('trustOverrides');
-  const override = (d.trustOverrides || {})[currentHostname] || 'auto';
-  trustSelect.value = override;
+  const data = await chrome.storage.local.get('trustOverrides');
+  const map = (data && data.trustOverrides) || {};
+  trustSelect.value = map[currentHostname] || 'auto';
 }
 
-// ---- Scan cookies scoped to the current URL ----
-async function scanCookies(url, kept) {
-  let all = [];
+// ---- Scanning -------------------------------------------------------------
+async function scanCookies(url, keptKeys) {
+  let cookies = [];
   if (/^https?:/i.test(url)) {
-    all = await chrome.cookies.getAll({ url });
+    cookies = await chrome.cookies.getAll({ url });
   }
+
   const items = [];
-  for (const c of all) {
-    let r = window.__caClassify__(c.name, c.value);
-    if (r.category === 'none') continue;
-    if (kept.indexOf(c.name) !== -1) {
-      r = { category: 'assets', score: 0, matchedRule: 'whitelist', locked: true };
-    }
-    const id = 'cookie::' + c.name;
-    const removeUrl = (c.secure ? 'https' : 'http') + '://' + c.domain.replace(/^\./, '') + (c.path || '/');
-    items.push({
-      id, key: c.name, value: c.value, type: 'cookie',
-      category: r.category, score: r.score, matchedRule: r.matchedRule, locked: r.locked
-    });
-    cookieMap.set(id, { url: removeUrl, name: c.name });
+  for (const cookie of cookies) {
+    const verdict = core.classifier.classify(cookie.name, cookie.value);
+    if (verdict.category === 'none') continue;
+    items.push(
+      core.classifier.applyWhitelist(
+        {
+          id: 'cookie::' + cookie.name + '::' + (cookie.path || '/'),
+          key: cookie.name,
+          value: cookie.value,
+          type: 'cookie',
+          category: verdict.category,
+          score: verdict.score,
+          matchedRule: verdict.matchedRule,
+          locked: verdict.locked,
+          // Raw record: needed to remove exactly this cookie later.
+          cookie
+        },
+        keptKeys
+      )
+    );
   }
-  return { items, total: all.length };
+  return { items, total: cookies.length };
 }
 
-// ---- Scan storage via injection ----
-async function scanStorage(kept) {
-  await chrome.scripting.executeScript({ target: { tabId: currentTab.id }, files: ['src/content/injector.js'] });
-  const [res] = await chrome.scripting.executeScript({
+async function scanStorage(keptKeys) {
+  await chrome.scripting.executeScript({ target: { tabId: currentTab.id }, files: SCAN_FILES });
+  const [result] = await chrome.scripting.executeScript({
     target: { tabId: currentTab.id },
-    func: (keptKeys) => window.__caScanStorage__(keptKeys),
-    args: [kept]
+    func: (keys) => window.__caScanStorage__(keys),
+    args: [keptKeys]
   });
-  const data = res && res.result ? res.result : { items: [], totals: {} };
+  const data = (result && result.result) || { items: [], totals: {} };
   return { items: data.items || [], totals: data.totals || {} };
 }
 
-// ---- Full scan ----
 async function runScan() {
   const tab = await getActiveTab();
-  const url = tab && tab.url ? tab.url : '';
-  if (!/^(https?|file):/i.test(url)) {
-    throw new Error(t('restrictedPage'));
-  }
+  const url = tab && typeof tab.url === 'string' ? tab.url : '';
+  if (!/^https?:/i.test(url)) throw new Error(t('restrictedPage'));
+
   currentTab = tab;
   currentUrl = url;
   currentHostname = new URL(url).hostname;
@@ -181,23 +228,16 @@ async function runScan() {
   await syncTrustSelect();
   await refreshIdentity();
 
-  const kept = await getKeptKeys(currentHostname);
-  const [cookieRes, storageRes] = await Promise.all([
-    scanCookies(currentUrl, kept),
-    scanStorage(kept)
-  ]);
+  const keptKeys = await getKeptKeys(currentHostname);
+  const cookieResult = await scanCookies(currentUrl, keptKeys);
+  const storageResult = await scanStorage(keptKeys);
 
-  const allItems = [...cookieRes.items, ...storageRes.items];
-  allItems.sort((a, b) => b.score - a.score);
-  currentItems = allItems;
-
-  return {
-    cookieTotal: cookieRes.total,
-    storageTotal: (storageRes.totals.localStorage || 0) + (storageRes.totals.sessionStorage || 0)
-  };
+  const all = cookieResult.items.concat(storageResult.items);
+  all.sort((a, b) => b.score - a.score || String(a.key).localeCompare(String(b.key)));
+  currentItems = all;
 }
 
-// ---- Render accordion with tri-state checkboxes (safe DOM only) ----
+// ---- Rendering ------------------------------------------------------------
 const CATEGORY_META = {
   privacy: { icon: '🚨', nameKey: 'catPrivacy' },
   junk: { icon: '🗑️', nameKey: 'catJunk' },
@@ -207,36 +247,43 @@ const TYPE_LABEL_KEY = { cookie: 'typeCookie', localStorage: 'typeLocal', sessio
 const TYPE_ICON = { cookie: '🍪', localStorage: '🗄️', sessionStorage: '📋' };
 
 function syncCategory(section) {
-  const items = Array.from(section.querySelectorAll('.item-check:not(:disabled)'));
+  const boxes = Array.from(section.querySelectorAll('.item-check'));
   const header = section.querySelector('.cat-check');
-  if (items.length === 0) {
+  if (!boxes.length) {
     header.checked = false;
     header.indeterminate = false;
     return;
   }
-  const checked = items.filter((c) => c.checked).length;
-  header.checked = checked === items.length;
-  header.indeterminate = checked > 0 && checked < items.length;
+  const checked = boxes.filter((box) => box.checked).length;
+  header.checked = checked === boxes.length;
+  header.indeterminate = checked > 0 && checked < boxes.length;
 }
 
 function renderAccordion() {
   accordionEl.textContent = '';
   const groups = { privacy: [], junk: [], assets: [] };
-  currentItems.forEach((it, idx) => {
-    (groups[it.category] || groups.junk).push({ it, idx });
+  currentItems.forEach((item) => {
+    const bucket = groups[item.category] || groups.junk;
+    bucket.push(item);
   });
 
-  ['privacy', 'junk', 'assets'].forEach((catId) => {
-    const meta = CATEGORY_META[catId];
-    const entries = groups[catId];
-    if (entries.length === 0) return;
+  for (const category of ['privacy', 'junk', 'assets']) {
+    const meta = CATEGORY_META[category];
+    const entries = groups[category];
+    if (!entries.length) continue;
 
     const section = el('section', 'category open');
 
     const head = el('div', 'cat-head');
+    head.setAttribute('role', 'button');
+    head.tabIndex = 0;
+    head.setAttribute('aria-expanded', 'true');
+
     const headCheck = el('input', 'cat-check');
     headCheck.type = 'checkbox';
-    headCheck.checked = catId !== 'assets';
+    headCheck.checked = category !== 'assets';
+    headCheck.setAttribute('aria-label', t(meta.nameKey));
+
     head.appendChild(headCheck);
     head.appendChild(el('span', 'cat-name', meta.icon + ' ' + t(meta.nameKey)));
     head.appendChild(el('span', 'cat-count', String(entries.length)));
@@ -244,140 +291,145 @@ function renderAccordion() {
 
     const body = el('div', 'cat-body');
 
-    entries.forEach(({ it, idx }) => {
+    for (const item of entries) {
       const row = el('div', 'item');
-      const cb = el('input', 'item-check');
-      cb.type = 'checkbox';
-      cb.dataset.index = String(idx);
-      // Behavioral assets are visually "safe" (score 0) but NOT locked: the
-      // user may still manually select and delete them. They start unchecked.
-      cb.checked = !it.locked;
+
+      const box = el('input', 'item-check');
+      box.type = 'checkbox';
+      box.dataset.id = item.id;
+      // Locked items are still selectable, but never pre-checked: deleting a
+      // session cookie is always an explicit, per-item human decision.
+      box.checked = !item.locked;
+      box.setAttribute('aria-label', item.key);
 
       const bodyEl = el('div', 'item-body');
       const keyRow = el('div', 'item-key-row');
-      keyRow.appendChild(el('span', 'type-badge', (TYPE_ICON[it.type] || '') + ' ' + t(TYPE_LABEL_KEY[it.type] || it.type)));
-      keyRow.appendChild(el('span', 'item-key', it.key));
-
+      keyRow.appendChild(el('span', 'type-badge', (TYPE_ICON[item.type] || '') + ' ' + t(TYPE_LABEL_KEY[item.type] || item.type)));
+      keyRow.appendChild(el('span', 'item-key', item.key));
       bodyEl.appendChild(keyRow);
-      bodyEl.appendChild(el('span', 'item-rule', it.matchedRule));
-      if (it.value) bodyEl.appendChild(el('div', 'item-value', truncate(it.value, 60)));
+      bodyEl.appendChild(el('span', 'item-rule', item.matchedRule || '—'));
+      if (item.value) bodyEl.appendChild(el('div', 'item-value', truncate(item.value, 60)));
 
-      // Non-blocking hint shown only when the user manually checks a locked asset.
       let warnEl = null;
-      if (it.locked) {
+      if (item.locked) {
         warnEl = el('div', 'item-warn', '⚠️ ' + t('warnManualOverride'));
         warnEl.hidden = true;
         bodyEl.appendChild(warnEl);
       }
 
-      const scoreClass = it.locked ? 'locked' : (it.score >= 60 ? 'high' : 'mid');
-      const scoreEl = el('span', 'item-score ' + scoreClass, String(it.score));
-
-      row.appendChild(cb);
+      const scoreClass = item.locked ? 'locked' : item.score >= 60 ? 'high' : 'mid';
+      row.appendChild(box);
       row.appendChild(bodyEl);
-      row.appendChild(scoreEl);
+      row.appendChild(el('span', 'item-score ' + scoreClass, String(item.score)));
       body.appendChild(row);
 
-      // Show the manual-override hint while a locked asset is checked.
-      cb.addEventListener('change', () => {
-        if (warnEl) warnEl.hidden = !cb.checked;
+      box.addEventListener('change', () => {
+        if (warnEl) warnEl.hidden = !box.checked;
         syncCategory(section);
       });
-    });
+    }
 
     section.appendChild(body);
     accordionEl.appendChild(section);
 
     headCheck.addEventListener('change', () => {
-      body.querySelectorAll('.item-check:not(:disabled)').forEach((c) => { c.checked = headCheck.checked; });
+      body.querySelectorAll('.item-check').forEach((box) => {
+        box.checked = headCheck.checked;
+      });
+      body.querySelectorAll('.item-warn').forEach((warn) => {
+        warn.hidden = !headCheck.checked;
+      });
       syncCategory(section);
     });
-    body.addEventListener('change', () => syncCategory(section));
-    head.addEventListener('click', (e) => {
-      if (e.target === headCheck) return;
-      section.classList.toggle('open');
+
+    const toggle = () => {
+      const open = section.classList.toggle('open');
+      head.setAttribute('aria-expanded', String(open));
+    };
+    head.addEventListener('click', (event) => {
+      if (event.target === headCheck) return;
+      toggle();
+    });
+    head.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      if (event.target === headCheck) return;
+      event.preventDefault();
+      toggle();
     });
 
     syncCategory(section);
-  });
-}
-
-// ---- Post-deletion verification: only grant bounty for actually-deleted keys ----
-async function deleteStorage(tabId, entries) {
-  const [res] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: (list) => list.map((e) => {
-      try {
-        const store = e.type === 'localStorage' ? window.localStorage : window.sessionStorage;
-        store.removeItem(e.key);
-        return { key: e.key, type: e.type, deleted: store.getItem(e.key) === null };
-      } catch (err) {
-        return { key: e.key, type: e.type, deleted: false };
-      }
-    }),
-    args: [entries]
-  });
-  return res && res.result ? res.result : [];
-}
-
-// ---- Events ----
-btnScan.addEventListener('click', async () => {
-  showState('scanning');
-  try {
-    await runScan();
-    if (currentItems.length === 0) {
-      doneText.textContent = t('noTrackers');
-      showState('done');
-    } else {
-      renderAccordion();
-      showState('result');
-    }
-  } catch (err) {
-    doneText.textContent = t('scanFailed', [err && err.message ? err.message : String(err)]);
-    showState('done');
   }
-});
+}
 
-btnClean.addEventListener('click', async () => {
-  const selected = [];
-  document.querySelectorAll('.item-check:not(:disabled)').forEach((cb) => {
-    if (!cb.checked) return;
-    const it = currentItems[Number(cb.dataset.index)];
-    if (it) selected.push(it);
+// ---- Deletion with post-verification -------------------------------------
+async function deleteStorage(tabId, entries) {
+  const [result] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (list) =>
+      list.map((entry) => {
+        try {
+          const store = entry.type === 'localStorage' ? window.localStorage : window.sessionStorage;
+          store.removeItem(entry.key);
+          return { key: entry.key, type: entry.type, deleted: store.getItem(entry.key) === null };
+        } catch (err) {
+          return { key: entry.key, type: entry.type, deleted: false };
+        }
+      }),
+    args: [entries.map((entry) => ({ key: entry.key, type: entry.type }))]
   });
-  if (selected.length === 0) return;
+  return (result && result.result) || [];
+}
 
-  const cookies = selected.filter((i) => i.type === 'cookie');
-  const storage = selected.filter((i) => i.type !== 'cookie');
+function cookieUrl(cookie) {
+  if (!cookie) return '';
+  const host = String(cookie.domain || '').replace(/^\./, '');
+  const path = typeof cookie.path === 'string' && cookie.path.charAt(0) === '/' ? cookie.path : '/';
+  return (cookie.secure ? 'https' : 'http') + '://' + host + path;
+}
 
-  let bountyGain = 0;
+async function cleanSelected() {
+  const selectedIds = Array.from(document.querySelectorAll('.item-check'))
+    .filter((box) => box.checked)
+    .map((box) => box.dataset.id);
+
+  const plan = core.engine.buildCleanPlan(currentItems, selectedIds);
+  if (!plan.cookies.length && !plan.storage.length) return null;
+
   let blocked = 0;
+  let bounty = 0;
   let freedBytes = 0;
   let failed = 0;
 
-  for (const it of cookies) {
-    const info = cookieMap.get(it.id);
-    if (!info) { failed++; continue; }
-    try { await chrome.cookies.remove({ url: info.url, name: info.name }); } catch (e) {}
-    const still = await chrome.cookies.get({ url: info.url, name: info.name });
-    if (still) {
+  for (const item of plan.cookies) {
+    const url = cookieUrl(item.cookie);
+    if (!url) {
+      failed++;
+      continue;
+    }
+    try {
+      await chrome.cookies.remove({ url, name: item.name });
+    } catch (err) {
+      /* read-only or already gone */
+    }
+    const remaining = await chrome.cookies.get({ url, name: item.name });
+    if (remaining) {
       failed++;
     } else {
       blocked++;
-      bountyGain += it.score || 0;
-      freedBytes += it.key.length + (it.value ? it.value.length : 0);
+      bounty += item.score || 0;
+      freedBytes += item.key.length + String(item.value || '').length;
     }
   }
 
-  if (storage.length) {
-    const results = await deleteStorage(currentTab.id, storage);
-    for (const r of results) {
-      if (r && r.deleted) {
+  if (plan.storage.length) {
+    const results = await deleteStorage(currentTab.id, plan.storage);
+    for (const result of results) {
+      if (result && result.deleted) {
         blocked++;
-        const it = storage.find((s) => s.key === r.key && s.type === r.type);
-        if (it) {
-          bountyGain += it.score || 0;
-          freedBytes += it.key.length + (it.value ? it.value.length : 0);
+        const item = plan.storage.find((candidate) => candidate.key === result.key && candidate.type === result.type);
+        if (item) {
+          bounty += item.score || 0;
+          freedBytes += item.key.length + String(item.value || '').length;
         }
       } else {
         failed++;
@@ -385,54 +437,88 @@ btnClean.addEventListener('click', async () => {
     }
   }
 
-  const stats = await getStats();
-  stats.bounty += bountyGain;
-  stats.blocked += blocked;
-  stats.freedKB += freedBytes / 1024;
-  await saveStats(stats);
-  await renderStats();
+  await addStats({ bounty, blocked, freedBytes });
 
-  let msg = t('reaped', [String(blocked), String(bountyGain)]);
-  if (failed > 0) msg += ' ' + t('warningHttpOnly', [String(failed)]);
-  doneText.textContent = msg;
-  showState('done');
+  // Drop everything that is gone so a later "back" cannot resurrect it.
+  const removed = new Set(plan.cookies.concat(plan.storage).map((item) => item.id));
+  currentItems = currentItems.filter((item) => !removed.has(item.id));
+
+  return { blocked, bounty, failed };
+}
+
+// ---- Events ---------------------------------------------------------------
+btnScan.addEventListener('click', async () => {
+  showState('scanning');
+  try {
+    await runScan();
+    if (!currentItems.length) {
+      doneText.textContent = t('noTrackers');
+      showState('done');
+      return;
+    }
+    renderAccordion();
+    showState('result');
+  } catch (err) {
+    doneText.textContent = t('scanFailed', [err && err.message ? err.message : String(err)]);
+    showState('done');
+  }
 });
 
-function backToInitial() { showState('initial'); }
-btnBackResult.addEventListener('click', backToInitial);
-btnBackDone.addEventListener('click', backToInitial);
+btnClean.addEventListener('click', async () => {
+  btnClean.disabled = true;
+  try {
+    const outcome = await cleanSelected();
+    if (!outcome) return;
+    let message = t('reaped', [String(outcome.blocked), String(outcome.bounty)]);
+    if (outcome.failed > 0) message += ' ' + t('warningHttpOnly', [String(outcome.failed)]);
+    doneText.textContent = message;
+    showState('done');
+  } catch (err) {
+    doneText.textContent = t('reapFailed', [err && err.message ? err.message : String(err)]);
+    showState('done');
+  } finally {
+    btnClean.disabled = false;
+  }
+});
 
-// Trust override change.
+btnBackResult.addEventListener('click', () => showState('initial'));
+btnBackDone.addEventListener('click', () => {
+  currentItems = [];
+  showState('initial');
+});
+
 trustSelect.addEventListener('change', async () => {
   if (!currentHostname) return;
-  const d = await chrome.storage.local.get('trustOverrides');
-  const overrides = d.trustOverrides || {};
-  overrides[currentHostname] = trustSelect.value;
-  await chrome.storage.local.set({ trustOverrides: overrides });
+  const data = await chrome.storage.local.get('trustOverrides');
+  const map = (data && data.trustOverrides) || {};
+  map[currentHostname] = trustSelect.value;
+  await chrome.storage.local.set({ trustOverrides: map });
   await refreshIdentity();
 });
 
-// ---- Init: apply i18n + render stats + resolve domain/identity ----
+// ---- Init -----------------------------------------------------------------
 function applyI18n() {
   document.querySelectorAll('[data-i18n]').forEach((node) => {
     node.textContent = t(node.getAttribute('data-i18n'));
   });
 }
 
-(async () => {
+(async function init() {
   applyI18n();
   await renderStats();
-  try {
-    const tab = await getActiveTab();
-    if (tab && tab.url && /^(https?|file):/i.test(tab.url)) {
-      currentHostname = new URL(tab.url).hostname;
-      domainLabel.textContent = currentHostname;
-      await syncTrustSelect();
-      await refreshIdentity();
-    } else {
-      domainLabel.textContent = t('restrictedPage');
-    }
-  } catch (e) {
-    domainLabel.textContent = '—';
+
+  const tab = await getActiveTab();
+  const url = tab && typeof tab.url === 'string' ? tab.url : '';
+  if (!/^https?:/i.test(url)) {
+    domainLabel.textContent = t('restrictedPage');
+    autoNote.hidden = true;
+    return;
   }
+
+  currentTab = tab;
+  currentUrl = url;
+  currentHostname = new URL(url).hostname;
+  domainLabel.textContent = currentHostname;
+  await syncTrustSelect();
+  await refreshIdentity();
 })();
