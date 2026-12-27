@@ -61,6 +61,23 @@ body {
 .identity-card.high-trust { border-color: rgba(255, 0, 128, 0.35); }
 .identity-card.high-trust .identity-status { color: var(--magenta); }
 
+/* Why automatic cleanup is paused on this site. */
+.auto-note {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--amber);
+}
+
+/* Visible keyboard focus for every interactive element. */
+:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+.btn:disabled { opacity: 0.5; cursor: progress; }
+.cat-head:focus-visible { border-radius: 12px; }
+
 /* Dashboard */
 .dashboard {
   display: grid;
