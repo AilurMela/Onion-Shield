@@ -1,143 +1,165 @@
 /**
- * Cookie-Assassin - Fingerprint identity (shared core, dependency-free).
+ * Cookie-Assassin - Identity fragmentation model (shared core, dependency-free).
  *
- * Generates a stable, per-install spoofing identity and decides when it is safe
- * to contact the network. Nothing here performs I/O: the caller injects
- * `fetchImpl`, which makes the "no silent network call" behaviour testable.
+ * An "identity" is a seed plus ONE internally consistent hardware profile. The
+ * seed is the only randomness; the profile is derived from it, so a single
+ * identity can never expose an impossible combination (e.g. 64 GB of RAM behind
+ * a decade-old GPU), which would itself be a fingerprint.
  *
- * Privacy note: the previous build called https://api.ipify.org on every
- * navigation, which traded a fingerprinting extension for an IP leak. Network
- * egress is now explicit opt-in (rotation.rotateOnNetworkChange) and throttled.
+ * Randomness is injected so the model is deterministic under test.
  *
  * References
  *  - crypto.getRandomValues: https://developer.mozilla.org/docs/Web/API/Crypto/getRandomValues
- *  - Fetch:                  https://developer.mozilla.org/docs/Web/API/Fetch_API
+ *  - Navigator.hardwareConcurrency: https://developer.mozilla.org/docs/Web/API/Navigator/hardwareConcurrency
+ *  - Navigator.deviceMemory: https://developer.mozilla.org/docs/Web/API/Navigator/deviceMemory
  */
 (function (root) {
   'use strict';
 
-  /** Placeholder host used when no identity has been derived yet. */
-  const UNKNOWN_HOST = 'unknown.host';
+  /** Realistic, internally consistent hardware profiles. */
+  const HARDWARE_PROFILES = Object.freeze([
+    Object.freeze({
+      cores: 4,
+      memoryGB: 4,
+      vendor: 'Google Inc. (Intel)',
+      renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)'
+    }),
+    Object.freeze({
+      cores: 8,
+      memoryGB: 8,
+      vendor: 'Google Inc. (Intel)',
+      renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)'
+    }),
+    Object.freeze({
+      cores: 8,
+      memoryGB: 16,
+      vendor: 'Google Inc. (Apple)',
+      renderer: 'ANGLE (Apple, Apple M1, OpenGL 4.1)'
+    }),
+    Object.freeze({
+      cores: 12,
+      memoryGB: 16,
+      vendor: 'Google Inc. (NVIDIA)',
+      renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti Direct3D11 vs_5_0 ps_5_0, D3D11)'
+    }),
+    Object.freeze({
+      cores: 16,
+      memoryGB: 32,
+      vendor: 'Google Inc. (AMD)',
+      renderer: 'ANGLE (AMD, AMD Radeon RX 6800 Direct3D11 vs_5_0 ps_5_0, D3D11)'
+    })
+  ]);
 
-  /** Minimum gap between network identity checks (5 minutes). */
+  const SEED_BYTES = 16;
+  const SEED_PATTERN = /^[0-9a-f]{32}$/;
+  /** Public-IP re-checks are throttled to once every 5 minutes per session. */
   const IP_CHECK_THROTTLE_MS = 5 * 60 * 1000;
 
-  /** Hardware profiles picked pseudo-randomly but deterministically. */
-  const HARDWARE_PROFILES = [
-    { vendor: 'Intel Inc.', renderer: 'Intel(R) Iris(TM) Plus Graphics 640', cores: 4, memory: 8 },
-    { vendor: 'Intel Inc.', renderer: 'Intel(R) UHD Graphics 620', cores: 8, memory: 8 },
-    { vendor: 'AMD', renderer: 'AMD Radeon RX 560 Series', cores: 8, memory: 16 },
-    { vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11)', cores: 12, memory: 8 },
-    { vendor: 'Apple Inc.', renderer: 'Apple M1', cores: 8, memory: 16 }
-  ];
-
   /**
-   * FNV-1a 32-bit hash. Small, fast, dependency-free and stable across engines.
+   * Stable 32-bit FNV-1a style hash. Unsigned result, so it is safe to use as a
+   * modulo operand on every platform.
    * @param {string} input
-   * @returns {number} unsigned 32-bit value
+   * @returns {number}
    */
   function hashString(input) {
     const str = String(input == null ? '' : input);
     let hash = 0x811c9dc5;
-    for (let i = 0; i < str.length; i += 1) {
+    for (let i = 0; i < str.length; i++) {
       hash ^= str.charCodeAt(i);
-      hash = Math.imul(hash, 0x01000193);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
     }
     return hash >>> 0;
   }
 
   /**
-   * Hex-encode bytes.
-   * @param {Uint8Array} bytes
-   * @returns {string}
+   * @param {string} seed 32 lowercase hex characters.
+   * @param {Array<object>} [profiles]
+   * @returns {object} hardware profile
+   */
+  function selectProfile(seed, profiles) {
+    const pool = Array.isArray(profiles) && profiles.length ? profiles : HARDWARE_PROFILES;
+    return pool[hashString(seed) % pool.length];
+  }
+
+  /**
+   * @param {ArrayLike<number>} bytes Any indexable byte sequence.
+   * @returns {string} lowercase hex
    */
   function bytesToHex(bytes) {
     let out = '';
-    for (let i = 0; i < bytes.length; i += 1) {
-      out += bytes[i].toString(16).padStart(2, '0');
+    for (let i = 0; i < bytes.length; i++) {
+      const value = Number(bytes[i]);
+      out += (Number.isFinite(value) ? value : 0).toString(16).padStart(2, '0');
     }
     return out;
   }
 
   /**
-   * Build a new install identity from 16 random bytes.
-   * @param {Uint8Array} [randomSource]
-   * @returns {{seed:string, hardwareIndex:number, profile:object}}
+   * Build a fresh identity.
+   * @param {() => ArrayLike<number>} randomBytes Injected CSPRNG wrapper.
+   * @param {number} [now]
+   * @returns {{seed:string, profileIndex:number, profile:object, createdAt:number}}
    */
-  function createIdentity(randomSource) {
-    const source = randomSource instanceof Uint8Array && randomSource.length === 16 ? randomSource : null;
-    if (!source) throw new TypeError('createIdentity expects 16 random bytes');
-    const seed = bytesToHex(source);
-    const hardwareIndex = hashString(seed) % HARDWARE_PROFILES.length;
-    return { seed, hardwareIndex, profile: HARDWARE_PROFILES[hardwareIndex] };
-  }
-
-  /**
-   * Re-derive the spoofed identity exposed to page scripts.
-   *
-   * `locked` is true on high-trust / session pages: there we present a plain
-   * Chrome UA and no hardware claims, because a broken bank page is worse than
-   * a fingerprint. An unknown host is treated as locked.
-   *
-   * @param {{seed?:string, timestamp?:number, locked?:boolean}} input
-   * @returns {object}
-   */
-  function deriveIdentity(input) {
-    const opts = input || {};
-    const seed = typeof opts.seed === 'string' && opts.seed ? opts.seed : '';
-    const locked = opts.locked !== false;
-    const ts = Number.isFinite(opts.timestamp) ? opts.timestamp : Date.now();
-    const h = hashString(seed + '|' + Math.floor(ts / 86400000));
-
-    if (locked) {
-      return {
-        version: 1,
-        locked: true,
-        userAgent: '',
-        platform: '',
-        vendor: '',
-        renderer: '',
-        cores: 0,
-        memory: 0
-      };
+  function createIdentity(randomBytes, now) {
+    const bytes = randomBytes();
+    // Structural validation rather than instanceof: the injected generator may
+    // come from another realm (tests, workers).
+    if (!bytes || typeof bytes.length !== 'number' || bytes.length !== SEED_BYTES) {
+      throw new Error('randomBytes must return exactly ' + SEED_BYTES + ' bytes');
     }
-
-    const profile = HARDWARE_PROFILES[h % HARDWARE_PROFILES.length];
+    for (let i = 0; i < SEED_BYTES; i++) {
+      const value = Number(bytes[i]);
+      if (!Number.isFinite(value) || value < 0 || value > 255) {
+        throw new Error('randomBytes returned a non-byte value at index ' + i);
+      }
+    }
+    const seed = bytesToHex(bytes);
+    const profile = selectProfile(seed);
     return {
-      version: 1,
-      locked: false,
-      userAgent:
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-      platform: 'Win32',
-      vendor: profile.vendor,
-      renderer: profile.renderer,
-      cores: profile.cores,
-      memory: profile.memory
+      seed,
+      profileIndex: HARDWARE_PROFILES.indexOf(profile),
+      profile,
+      createdAt: Number.isFinite(now) ? now : Date.now()
     };
   }
 
   /**
-   * Decide whether the extension may spend a request on an IP check.
-   * @param {{lastCheck?:number, now?:number, enabled?:boolean}} input
+   * Decide whether the identity must be rotated because the network changed.
+   * Pure: the caller persists the returned identity.
+   *
+   * @param {object|null} identity
+   * @param {string|null} ipHash   Hash of the current public IP, null if unknown.
+   * @param {number} now
+   * @param {number} [lastCheck]   Timestamp of the previous check this session.
+   * @returns {{rotate:boolean, checked:boolean, ipHash:string|null}}
+   */
+  function planIpRotation(identity, ipHash, now, lastCheck) {
+    const previousCheck = Number.isFinite(lastCheck) ? lastCheck : 0;
+    const elapsed = now - previousCheck;
+    if (!ipHash) return { rotate: false, checked: false, ipHash: null };
+    if (elapsed >= 0 && elapsed < IP_CHECK_THROTTLE_MS) return { rotate: false, checked: false, ipHash };
+    if (!identity) return { rotate: false, checked: true, ipHash };
+    if (identity.ipHash && identity.ipHash !== ipHash) return { rotate: true, checked: true, ipHash };
+    return { rotate: false, checked: true, ipHash };
+  }
+
+  /**
+   * @param {unknown} seed
    * @returns {boolean}
    */
-  function shouldCheckIp(input) {
-    const opts = input || {};
-    if (opts.enabled !== true) return false;
-    const now = Number.isFinite(opts.now) ? opts.now : Date.now();
-    const last = Number.isFinite(opts.lastCheck) ? opts.lastCheck : 0;
-    return now - last >= IP_CHECK_THROTTLE_MS;
+  function isValidSeed(seed) {
+    return typeof seed === 'string' && SEED_PATTERN.test(seed);
   }
 
   root.CA = root.CA || {};
   root.CA.identity = {
-    UNKNOWN_HOST,
-    IP_CHECK_THROTTLE_MS,
     HARDWARE_PROFILES,
+    IP_CHECK_THROTTLE_MS,
     hashString,
+    selectProfile,
     bytesToHex,
     createIdentity,
-    deriveIdentity,
-    shouldCheckIp
+    planIpRotation,
+    isValidSeed
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
