@@ -3,31 +3,34 @@
     "message": "Cookie-Assassin"
   },
   "extDescription": {
-    "message": "Dynamic Onion Shield: identity fragmentation, trust tiers, and precise tracking cleanup."
+    "message": "Local-only privacy shield: identity fragmentation, trust tiers and precise tracker cleanup."
   },
   "identityFragmented": {
-    "message": "Fragmented (New Identity)"
+    "message": "Fragmented (new identity)"
   },
   "identityFrozen": {
-    "message": "Identity Frozen"
+    "message": "Identity frozen"
   },
   "identityHighTrust": {
-    "message": "High Trust Protected"
+    "message": "High-trust protected"
+  },
+  "autoCleanPaused": {
+    "message": "Auto-clean paused on this site"
   },
   "trustLabel": {
-    "message": "Trust Mode"
+    "message": "Trust mode"
   },
   "trustAuto": {
-    "message": "Smart Auto"
+    "message": "Smart auto"
   },
   "trustForce": {
-    "message": "Force Fragment"
+    "message": "Force fragment"
   },
   "trustDomain": {
-    "message": "Trust Domain"
+    "message": "Trust this domain"
   },
   "statBounty": {
-    "message": "Bounty Score"
+    "message": "Bounty score"
   },
   "statBlocked": {
     "message": "Total blocked"
@@ -36,19 +39,19 @@
     "message": "Space freed"
   },
   "btnScan": {
-    "message": "Full Scan"
+    "message": "Full scan"
   },
   "scanningHint": {
-    "message": "Analyzing Cookie / LocalStorage / SessionStorage..."
+    "message": "Analyzing cookies, localStorage and sessionStorage..."
   },
   "catPrivacy": {
-    "message": "Privacy Threats"
+    "message": "Privacy threats"
   },
   "catJunk": {
-    "message": "Performance Junk"
+    "message": "Performance junk"
   },
   "catAssets": {
-    "message": "Behavioral Assets"
+    "message": "Behavioural assets"
   },
   "btnClean": {
     "message": "Reap selected"
@@ -60,7 +63,7 @@
     "message": "Back"
   },
   "noTrackers": {
-    "message": "No trackers found. Your privacy is clean."
+    "message": "No trackers found. This site is clean."
   },
   "reaped": {
     "message": "Reaped $1 item(s). +$2 bounty."
@@ -78,15 +81,15 @@
     "message": "Cookie"
   },
   "typeLocal": {
-    "message": "LocalStorage"
+    "message": "localStorage"
   },
   "typeSession": {
-    "message": "SessionStorage"
+    "message": "sessionStorage"
   },
   "warningHttpOnly": {
-    "message": "Warning: $1 item(s) could not be deleted (HttpOnly/read-only). No bounty granted for them."
+    "message": "Warning: $1 item(s) could not be deleted (HttpOnly or read-only). No bounty granted."
   },
   "warnManualOverride": {
-    "message": "Manual Override: Deleting this might log you out."
+    "message": "Manual override: deleting this may sign you out."
   }
 }

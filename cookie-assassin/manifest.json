@@ -1,20 +1,19 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extName__",
-  "version": "6.0.0",
+  "version": "6.1.0",
   "description": "__MSG_extDescription__",
   "default_locale": "en",
+  "minimum_chrome_version": "116",
   "permissions": [
-    "activeTab",
-    "scripting",
-    "storage",
     "cookies",
-    "webNavigation",
     "declarativeNetRequest",
     "proxy",
-    "sidePanel"
+    "scripting",
+    "storage",
+    "webNavigation"
   ],
-  "host_permissions": ["<all_urls>"],
+  "host_permissions": ["*://*/*"],
   "background": {
     "service_worker": "src/background/service-worker.js"
   },
@@ -22,12 +21,9 @@
     "default_title": "__MSG_extName__",
     "default_popup": "src/popup/popup.html"
   },
-  "side_panel": {
-    "default_path": "src/popup/popup.html"
-  },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
+      "matches": ["*://*/*"],
       "js": ["src/content/inject-fp.js"],
       "run_at": "document_start",
       "world": "MAIN",

@@ -1,18 +1,21 @@
 {
   "extName": {
-    "message": "Cookie-Assassin"
+    "message": "Cookie-Assassin 洋葱盾"
   },
   "extDescription": {
-    "message": "动态洋葱护盾：身份碎片化、信任分层与精准追踪清理。"
+    "message": "纯本地隐私防护：身份碎片化、信任分级与精准跟踪清理。"
   },
   "identityFragmented": {
-    "message": "碎片化（新身份）"
+    "message": "已碎片化（新身份）"
   },
   "identityFrozen": {
     "message": "身份已冻结"
   },
   "identityHighTrust": {
-    "message": "高信任保护中"
+    "message": "高信任站点保护中"
+  },
+  "autoCleanPaused": {
+    "message": "本站已暂停自动清理"
   },
   "trustLabel": {
     "message": "信任模式"
@@ -24,22 +27,22 @@
     "message": "强制碎片化"
   },
   "trustDomain": {
-    "message": "信任该域名"
+    "message": "信任本站"
   },
   "statBounty": {
-    "message": "赏金积分"
+    "message": "清理积分"
   },
   "statBlocked": {
-    "message": "累计拦截"
+    "message": "累计清理"
   },
   "statFreed": {
     "message": "释放空间"
   },
   "btnScan": {
-    "message": "全面扫描"
+    "message": "完整扫描"
   },
   "scanningHint": {
-    "message": "正在分析 Cookie / LocalStorage / SessionStorage…"
+    "message": "正在分析 Cookie、localStorage 与 sessionStorage..."
   },
   "catPrivacy": {
     "message": "隐私威胁"
@@ -51,7 +54,7 @@
     "message": "行为资产"
   },
   "btnClean": {
-    "message": "收割选中项"
+    "message": "清理所选"
   },
   "btnRescan": {
     "message": "重新扫描"
@@ -60,33 +63,33 @@
     "message": "返回"
   },
   "noTrackers": {
-    "message": "未发现追踪器，你的隐私很干净。"
+    "message": "未发现跟踪项，本站很干净。"
   },
   "reaped": {
-    "message": "已收割 $1 项，获得 +$2 赏金。"
+    "message": "已清理 $1 项，获得 $2 积分。"
   },
   "reapFailed": {
-    "message": "收割失败：$1"
+    "message": "清理失败：$1"
   },
   "scanFailed": {
     "message": "扫描失败：$1"
   },
   "restrictedPage": {
-    "message": "受限页面"
+    "message": "受限制的页面"
   },
   "typeCookie": {
     "message": "Cookie"
   },
   "typeLocal": {
-    "message": "本地存储"
+    "message": "localStorage"
   },
   "typeSession": {
-    "message": "会话存储"
+    "message": "sessionStorage"
   },
   "warningHttpOnly": {
-    "message": "警告：$1 项无法删除（HttpOnly/只读），未授予赏金。"
+    "message": "警告：有 $1 项无法删除（HttpOnly 或只读），未计入积分。"
   },
   "warnManualOverride": {
-    "message": "手动覆盖：删除此项可能会导致你退出登录。"
+    "message": "手动覆盖：删除可能导致账号退出登录。"
   }
 }
